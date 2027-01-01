@@ -91,7 +91,7 @@ repository clones that branch into an nginx pod and re-fetches it every 60
 seconds. GitHub Pages still builds it, but the domain's DNS points at the
 cluster, so the build is no longer what a visitor receives.
 
-`.github/workflows/publish.yml` owns that branch. On every push to `main` it
+`.woodpecker.yml` owns that branch. On every push to `main` it
 does three things:
 
 1. It adds a throwaway worktree on `gh-pages` and empties it.
@@ -100,7 +100,7 @@ does three things:
 3. It commits as `🌐 site: publish`, with the source commit in the body, and
    pushes.
 
-Before any of that, a first job runs `tools/pdf-actions.py` over both CV files.
+Before any of that, a first step runs `tools/pdf-actions.py` over both CV files.
 It runs on pull requests too, where it is the only job. It decompresses every
 stream in each PDF and looks for an action that fires when a reader opens it
 (`/OpenAction`, `/JavaScript`, `/Launch`, `/SubmitForm`). Both files print
@@ -110,12 +110,12 @@ on `main` it stops the publish before the branch is touched.
 A publish that fails on `main` opens an issue saying the site still serves the
 previous commit, with the run in it, and the next successful publish comments
 and closes it. Without that the failure would be a red run nobody looks at.
-Issues are switched off on this repository, so the alarm cannot open one yet:
-until that changes, a failed publish reports itself only as a failed run, and
-the alert job says so in the run's error annotation.
+The alarm needs the `github_token` secret in Woodpecker (a GitHub token with
+contents and issues write access); until that secret is set, a failed publish
+reports itself only as a failed pipeline.
 
 So the push to `main` is the release, and nothing is copied by hand. The branch
-is never edited directly. Starting the same workflow from the Actions tab
+is never edited directly. Starting the pipeline manually on `main` in Woodpecker
 republishes `main` as it stands, which is what to use when the cluster's clone
 needs a fresh commit without a source change.
 
@@ -139,14 +139,18 @@ old ones. Left alone, the next release pull request shows work that already
 landed, and the two branches no longer share a base.
 
 `develop` refuses force pushes deliberately: a rewritten `develop` would detach
-every open feature branch from its base. So `.github/workflows/realign-develop.yml`
-merges `main` into `develop` after every push to `main`, as an ordinary commit
-the protection allows. The release commits arrive under their new SHAs, the
-release pull request's diff goes back to the work that has not landed, and the
-merge commit is flattened by the next release's rebase merge. Starting it from
-the Actions tab realigns a repository that drifted before the workflow existed.
-A merge that conflicts fails the run and leaves `develop` untouched, rather than
-half moved.
+every open feature branch from its base. So the `realign-develop` step in
+`.woodpecker.yml` merges `main` into `develop` after every push to `main`, as an
+ordinary commit the protection allows. The release commits arrive under their
+new SHAs, the release pull request's diff goes back to the work that has not
+landed, and the merge commit is flattened by the next release's rebase merge.
+Starting the pipeline manually on `main` in Woodpecker realigns a repository
+that drifted before the step existed. A merge that conflicts fails the pipeline
+and leaves `develop` untouched, rather than half moved.
+
+Woodpecker repository secrets are managed in the repository's settings in
+Woodpecker; the pipeline expects one secret, `github_token`, available to
+`push` and `manual` events.
 
 A local `develop` in the canonical checkout follows the workflow with
 `git pull --ff-only`.

@@ -18,6 +18,11 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- CI moved from GitHub Actions to Woodpecker CI (`https://ci.ashudev.com`).
+  `.woodpecker.yml` replaces `.github/workflows/publish.yml` and
+  `realign-develop.yml` with one pipeline: pull requests run the CV gate, and
+  pushes to `main` gate, publish `gh-pages`, close the alarm and realign
+  `develop`.
 - The workflow splits the gate and the publish into separate jobs, each with the
   permission it needs instead of one job holding a write token throughout.
   Pull request runs cancel their own previous run; publishes still queue.
