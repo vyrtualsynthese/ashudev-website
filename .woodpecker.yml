@@ -1,0 +1,218 @@
+---
+# Woodpecker pipelines for ashudev.com, replacing the GitHub Actions
+# workflows. One pipeline covers every event:
+#
+# - Pull requests run the CV gate and stop there.
+# - Pushes to `main` and manual runs on `main` gate, publish `gh-pages` from
+#   `src/`, close the publish alarm on success and realign `develop` with
+#   `main`.
+#
+# `gh-pages` is the site: the homelab cluster clones that branch and serves it,
+# re-fetching every 60 seconds. This pipeline is the only writer of the branch.
+# The write token is a Woodpecker secret named `github_token` (a GitHub token
+# with contents and issues write access).
+when:
+  - event: [push, manual]
+    branch: main
+  - event: pull_request
+
+# Two publishes must not race; a queued run republishes the newer `src/`
+# instead of failing against a branch that moved. Pull request runs write
+# nothing and are cancelled by the repository's Woodpecker setting instead.
+concurrency:
+  limit: 1
+
+clone:
+  - name: git
+    image: docker.io/woodpeckerci/plugin-git:2.12.1
+    settings:
+      # The realign fetch and the merge-base check need the full history; the
+      # default partial clone would truncate it to one commit.
+      partial: false
+      depth: 0
+
+steps:
+  - name: gate
+    image: docker.io/library/python:3.12-slim-bookworm
+    commands:
+      - python3 tools/pdf-actions.py src/assets/cv/*.pdf
+
+  - name: publish
+    image: docker.io/library/debian:bookworm-slim
+    depends_on: [gate]
+    when:
+      - event: [push, manual]
+        branch: main
+        status: [success]
+    environment:
+      GH_TOKEN:
+        from_secret: github_token
+    commands:
+      - |
+        set -eu
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          git gh ca-certificates >/dev/null
+        git config credential.helper \
+          '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+
+        SOURCE_SHA="$(git rev-parse HEAD)"
+        git fetch --no-tags origin \
+          +refs/heads/gh-pages:refs/remotes/origin/gh-pages
+
+        # A throwaway worktree, not the checked-out one: the published tree is
+        # the site at the root, not the repository's layout.
+        PAGES="$(mktemp -d /tmp/gh-pages.XXXXXX)"
+        git worktree add --detach "$PAGES" origin/gh-pages
+        cd "$PAGES"
+
+        # The branch holds nothing but the site, so the whole tree is replaced.
+        git rm -rq --ignore-unmatch -- .
+        cp -a "$CI_WORKSPACE/src/." .
+
+        # Kept to leave the branch a valid GitHub Pages source. The cluster
+        # ignores both: it clones the branch and nginx serves the files.
+        printf 'ashudev.com\n' > CNAME
+        touch .nojekyll
+
+        git add -A
+        # A merge that changes nothing under `src/` still needs the commit: the
+        # cluster serves the branch tip, and a manual run exists precisely to
+        # give it a fresh one.
+        git -c user.name='woodpecker-ci' \
+            -c user.email='woodpecker-ci@ashudev.com' \
+            commit -q --allow-empty \
+            -m '🌐 site: publish' -m "Source: $SOURCE_SHA"
+        git push origin HEAD:gh-pages
+
+        # Lets the failure report tell a failed publish from a failed realign.
+        touch "$CI_WORKSPACE/.publish-ok"
+
+  - name: close-publish-alarm
+    image: docker.io/library/debian:bookworm-slim
+    depends_on: [publish]
+    # The site is already published at this point, so nothing this step does
+    # may fail the pipeline: a `gh` hiccup must not be reported as a failed
+    # publish. A leftover alarm is closed by the next successful run.
+    failure: ignore
+    when:
+      - event: [push, manual]
+        branch: main
+        status: [success]
+    environment:
+      GH_TOKEN:
+        from_secret: github_token
+    commands:
+      - |
+        set -eu
+        apt-get update
+        apt-get install -y --no-install-recommends gh ca-certificates >/dev/null
+        export TITLE='Publish failed: the site still serves the previous commit'
+        for NUMBER in $(gh issue list --repo "$CI_REPO" --limit 100 \
+            --search 'is:open in:title "Publish failed"' --json number,title \
+            --jq '.[] | select(.title == env.TITLE) | .number'); do
+          gh issue comment "$NUMBER" --repo "$CI_REPO" \
+            --body "Publish restored by $CI_PIPELINE_URL."
+          gh issue close "$NUMBER" --repo "$CI_REPO"
+        done
+
+  - name: report-publish-failure
+    image: docker.io/library/debian:bookworm-slim
+    depends_on: [gate, publish]
+    # A failure on `main` leaves the site serving the previous commit until
+    # someone acts, and nothing else says so. A red pull request check is its
+    # own report, so it is not repeated here.
+    when:
+      - event: [push, manual]
+        branch: main
+        status: [failure]
+    environment:
+      GH_TOKEN:
+        from_secret: github_token
+    commands:
+      - |
+        set -eu
+        if [ -f "$CI_WORKSPACE/.publish-ok" ]; then
+          echo "The publish succeeded; the failure is in another step," \
+            "so no publish issue is opened."
+          exit 0
+        fi
+        apt-get update
+        apt-get install -y --no-install-recommends gh ca-certificates >/dev/null
+        export TITLE='Publish failed: the site still serves the previous commit'
+        RUN="$CI_PIPELINE_URL"
+        BODY=$(cat <<EOF
+        A publish of main failed, so gh-pages was not touched and the cluster
+        keeps serving the previous commit.
+
+        - Run: $RUN
+        - Triggered by: $CI_PIPELINE_EVENT on $CI_COMMIT_SHA
+
+        Fix the cause, then start this pipeline manually in Woodpecker against
+        main. It rebuilds gh-pages from main, and closes this issue when it
+        succeeds.
+        EOF
+        )
+        # A failed lookup must not lose the alarm: fall through and create.
+        NUMBER=$(gh issue list --repo "$CI_REPO" --limit 100 \
+          --search 'is:open in:title "Publish failed"' --json number,title \
+          --jq '.[] | select(.title == env.TITLE) | .number' 2>/dev/null \
+          | sed -n '1p') || true
+        if [ -n "$NUMBER" ]; then
+          gh issue comment "$NUMBER" --repo "$CI_REPO" --body "$BODY"
+        elif ! gh issue create --repo "$CI_REPO" \
+            --title "$TITLE" --body "$BODY"; then
+          echo "The publish of main failed and no issue could be opened:" \
+            "the repository has Issues disabled." \
+            "Nothing else reports this — see $RUN"
+          exit 1
+        fi
+
+  - name: realign-develop
+    image: docker.io/library/debian:bookworm-slim
+    # A failure on `main` still realigns the branches; it does not wait on the
+    # publish. It works in its own temporary repository so it cannot move the
+    # shared checkout under the gate or the publish.
+    when:
+      - event: [push, manual]
+        branch: main
+    environment:
+      GH_TOKEN:
+        from_secret: github_token
+    commands:
+      - |
+        set -eu
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          git ca-certificates >/dev/null
+        git config credential.helper \
+          '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+
+        WORK="$(mktemp -d /tmp/realign.XXXXXX)"
+        cd "$WORK"
+        git init -q .
+        git config user.name 'woodpecker-ci'
+        git config user.email 'woodpecker-ci@ashudev.com'
+        git remote add origin "$(git -C "$CI_WORKSPACE" remote get-url origin)"
+        git fetch --no-tags origin \
+          +refs/heads/main:refs/remotes/origin/main \
+          +refs/heads/develop:refs/remotes/origin/develop
+
+        if git merge-base --is-ancestor origin/main origin/develop; then
+          echo "develop already contains main; nothing to realign."
+          exit 0
+        fi
+
+        git switch --create develop origin/develop
+        if ! git merge --no-ff --no-edit \
+            -m '🔀 merge: bring main into develop' origin/main; then
+          git merge --abort || true
+          echo "main does not merge into develop cleanly; resolve it from" \
+            "the canonical checkout."
+          exit 1
+        fi
+
+        # A normal push, never a force: develop refuses those, and a rejected
+        # push fails this run instead of overwriting a commit that landed
+        # meanwhile.
+        git push origin develop
